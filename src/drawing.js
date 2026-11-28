@@ -972,7 +972,7 @@ class TupletBracket extends Draw {
 		if (!this.numeralOnly) {
 			// Full bracket: hooks + lines + gap for numeral
 			var hookH = fs * 0.15 * (this.below ? -1 : 1)
-			var textW = ctx.measureText ? textSize * 0.6 : 6
+			var textW = ctx.measureText ? textSize * 0.6 * String(this.numeral).length : 6
 			var gapHalf = textW * 0.8
 
 			ctx.strokeStyle = inkColor()

@@ -259,7 +259,15 @@ function applyCollapse(el, collapse, sysIdx, staves) {
 	if (!collapse || el._staff == null) return 0
 	var c = collapse[sysIdx]
 	var si = el._staff
-	if (c.hidden[si]) el.hidden = true
+	if (c.hidden[si]) {
+		// A mark that belongs to the system rather than its staff (a tempo
+		// mark) moves onto the first staff shown in this system
+		if (el._systemMark) {
+			var top = c.hidden.indexOf(false)
+			if (top >= 0) return c.dy[top] + getStaffY(top) - getStaffY(si)
+		}
+		el.hidden = true
+	}
 	if (el._connectTo != null && el._connectTo >= 0) {
 		// Connect to the next staff shown in this system, through collapsed
 		// ones that connect onwards
@@ -690,7 +698,7 @@ function computeBadness(lineWidth, pageWidth, isLastLine) {
  */
 const REFLOW_THRESHOLD = 0.75
 
-function reflowIfSparse(boundaries, firstBreaks, pageWidth, leftMargin, singleLineWidth) {
+function reflowIfSparse(boundaries, firstBreaks, pageWidth, leftMargin, singleLineWidth, staves) {
 	if (firstBreaks.length === 0) return firstBreaks
 
 	var breakXs = firstBreaks.map(b => b.x)
@@ -728,10 +736,35 @@ function reflowIfSparse(boundaries, firstBreaks, pageWidth, leftMargin, singleLi
 
 	// Map break X positions back to original (unscaled) coordinates.
 	// The boundaryIndex is still valid since both arrays have the same length.
-	return newBreaks.map(brk => ({
+	var reflowed = newBreaks.map(brk => ({
 		...brk,
 		x: boundaries[brk.boundaryIndex].x,
 	}))
+
+	// The packed systems are compressed to the page by their springs, which
+	// stop at the notes' rigid widths: where a system can't get down to the
+	// page width (bars of tuplets under a melody have little give), the
+	// first breaks stand, so a bar isn't drawn past the page's edge.
+	if (staves && !systemsCompress(staves, reflowed, pageWidth, singleLineWidth)) return firstBreaks
+	return reflowed
+}
+
+/**
+ * Whether every justified system of `breaks` fits in pageWidth under the
+ * spring-rod model (buildSpringMap); the last system isn't justified, and
+ * the uniform model always scales to the width.
+ */
+function systemsCompress(staves, breaks, pageWidth, singleLineWidth) {
+	if (getSpacingModel() !== 'spring') return true
+	var xs = breaks.map(b => b.x)
+	for (var k = 0; k < xs.length; k++) {
+		var start = k === 0 ? 0 : xs[k - 1], end = xs[k]
+		var map = buildSpringMap(staves, start, end, pageWidth)
+		if (!map) continue
+		var width = (end - start) + map.anchorOffsets[map.anchorOffsets.length - 1]
+		if (width > pageWidth * 1.02) return false
+	}
+	return true
 }
 
 // Maximum stretch factor per gap between adjacent anchors (note positions).
@@ -1275,9 +1308,10 @@ function layoutTripletBrackets(drawing, staves) {
 			if ((token.type === 'Note' || token.type === 'Chord' || token.type === 'Rest') &&
 				token.triplet === 1) {
 
-				// Collect all tokens in this triplet group
+				// Collect all tokens in this tuplet group, up to its end or
+				// the bar's (a MusicXML 36-tuplet runs past 20 tokens)
 				var groupTokens = [token]
-				var maxScan = Math.min(tokens.length, i + 20)
+				var maxScan = tokens.length
 				for (var j = i + 1; j < maxScan; j++) {
 					var nt = tokens[j]
 					if (nt.type === 'Barline') break
@@ -1296,6 +1330,9 @@ function layoutTripletBrackets(drawing, staves) {
 						endHead = groupTokens[gi].drawingNoteHead
 					}
 				}
+
+				// A MusicXML tuplet whose number the engraver hid (show-number none)
+				if (token.tupletShow === false) startHead = endHead = null
 
 				if (startHead && endHead) {
 					var startX = startHead.x
@@ -1366,7 +1403,9 @@ function layoutTripletBrackets(drawing, staves) {
 							if (bracketPos > -4) bracketPos = -4  // never closer than 0 below bottom line
 						}
 						var below = !above
-						var bracket = new TupletBracket('3', spanW, below, allBeamed)
+						// The tuplet's number (tupletNum, from a MusicXML
+						// time-modification); NWC tokens are triplets
+						var bracket = new TupletBracket(String(token.tupletNum || 3), spanW, below, allBeamed)
 						bracket.moveTo(startX, getStaffY(si))
 						bracket.positionY(bracketPos)
 						drawing.add(bracket)
@@ -2203,7 +2242,7 @@ function scoreWrapLayout(drawing, data, staves, stavePointers, ctx, canvas) {
 
 	// Two-pass refinement: if systems are poorly filled (large gaps from
 	// spring compression), re-run DP with scaled widths to pack more bars.
-	systemBreaks = reflowIfSparse(breakBoundaries, systemBreaks, effectivePageWidth, leftMargin, singleLineWidth)
+	systemBreaks = reflowIfSparse(breakBoundaries, systemBreaks, effectivePageWidth, leftMargin, singleLineWidth, staves)
 
 	// Build the break X list for the reflow
 	var breakXs = systemBreaks.map(b => b.x)
@@ -2316,11 +2355,11 @@ function scoreWrapLayout(drawing, data, staves, stavePointers, ctx, canvas) {
 		}
 	}
 
-	// Per-system vertical placement: each gap sized from its two systems
-	var systemGaps = computeSystemGaps(staves, breakXs)
 	// Collapsed staves (Boundary Collapse) leave some systems shorter
 	var collapse = computeCollapse(staves, systemBreaks, systemCount, systemHeight)
 	var sysHeight = function(k) { return collapse ? collapse[k].height : systemHeight }
+	// Per-system vertical placement: each gap sized from its two systems
+	var systemGaps = computeSystemGaps(staves, breakXs, collapse)
 	var systemYs = [0]
 	for (var gk = 1; gk < systemCount; gk++) systemYs.push(systemYs[gk - 1] + sysHeight(gk - 1) + systemGaps[gk - 1])
 
@@ -2688,7 +2727,7 @@ function scorePageLayout(drawing, data, staves, stavePointers, ctx, canvas) {
 	var systemBreaks = computeSystemBreaks(breakBoundaries, effectiveContentW, leftMargin)
 
 	// Two-pass refinement: same as wrap mode
-	systemBreaks = reflowIfSparse(breakBoundaries, systemBreaks, effectiveContentW, leftMargin, singleLineWidth)
+	systemBreaks = reflowIfSparse(breakBoundaries, systemBreaks, effectiveContentW, leftMargin, singleLineWidth, staves)
 
 	var breakXs = systemBreaks.map(b => b.x)
 	var systemCount = breakXs.length + 1
@@ -2794,11 +2833,11 @@ function scorePageLayout(drawing, data, staves, stavePointers, ctx, canvas) {
 	var topClearance = computeSystemTopClearance(staves)
 	var firstTopClearance = computeSystemTopClearance(staves, true)
 
-	// Gap below each system, sized from its own content (see computeSystemGaps)
-	var systemGaps = computeSystemGaps(staves, breakXs)
 	// Collapsed staves (Boundary Collapse) leave some systems shorter
 	var collapse = computeCollapse(staves, systemBreaks, systemCount, systemHeight)
 	var sysHeight = function(k) { return collapse ? collapse[k].height : systemHeight }
+	// Gap below each system, sized from its own content (see computeSystemGaps)
+	var systemGaps = computeSystemGaps(staves, breakXs, collapse)
 
 	var pages = []        // [{systemStart, systemEnd}]
 	var currentPage = 0
@@ -3549,21 +3588,34 @@ function tokenExtent(tok) {
  * voltas, high notes above). gaps[last] is the room below the final system.
  * Uses single-line X positions, so call before reflow.
  */
-function computeSystemGaps(staves, breakXs) {
+function computeSystemGaps(staves, breakXs, collapse) {
 	var fs = getFontSize()
 	var hs = fs / 8
 	var n = breakXs.length + 1
 	var below = new Array(n).fill(0)  // lowest position under the last group
 	var above = new Array(n).fill(8)  // highest position over the first group
-	var firstY = getStaffY(0), lastY = getStaffY(staves.length - 1)
 	var sysOf = function(x) {
 		var k = 0
 		while (k < breakXs.length && x > breakXs[k]) k++
 		return k
 	}
+	// The top and bottom staff positions shown in each system: with
+	// collapsed staves (computeCollapse) a system's first shown staff may
+	// not be the score's first, and its high notes then set the gap above
+	var firstYs = [], lastYs = []
+	for (var k = 0; k < n; k++) {
+		var top = Infinity, bottom = -Infinity
+		for (var si = 0; si < staves.length; si++) {
+			if (collapse && collapse[k] && collapse[k].hidden[si]) continue
+			top = Math.min(top, getStaffY(si))
+			bottom = Math.max(bottom, getStaffY(si))
+		}
+		firstYs.push(top)
+		lastYs.push(bottom)
+	}
 	for (var si = 0; si < staves.length; si++) {
-		var inFirst = getStaffY(si) === firstY, inLast = getStaffY(si) === lastY
-		if (!inFirst && !inLast) continue
+		var y = getStaffY(si)
+		if (!firstYs.some(function(fy) { return fy === y }) && !lastYs.some(function(ly) { return ly === y })) continue
 		var lyricLines = lyricLineCount(staves[si])
 		var lyricLo = lyricLines ? -13 - Math.ceil((lyricLines - 1) * lyricLineHeight() / hs) : 0
 		var lastX = 0
@@ -3573,6 +3625,7 @@ function computeSystemGaps(staves, breakXs) {
 			var e = tokenExtent(tok)
 			if (!e) continue
 			var k = sysOf(lastX)
+			var inFirst = firstYs[k] === y, inLast = lastYs[k] === y
 			if (inLast) {
 				below[k] = Math.min(below[k], e.lo)
 				if (lyricLo && (tok.texts || tok.text)) below[k] = Math.min(below[k], lyricLo)
@@ -3652,11 +3705,14 @@ function buildStaffYMap(staves, allowLayering, extents, titleBottom) {
 	var halfSpace = fs / 8  // 1 NWC staff position = half a space = fontSize/8 px
 	// First staff's bottom line: at least 4 fs down, and low enough that content
 	// above its top line (tempo, text, high notes) clears the title block.
+	// A staff that opens with a Collapse boundary is hidden in the first
+	// system (computeCollapse), so the staves under it stand at the top
+	// there and their content sets the clearance too.
 	var above = 0
 	if (extents) {
 		for (var ei = 0; ei < staves.length && ei < extents.length; ei++) {
 			above = Math.max(above, (extents[ei].headMax || extents[ei].maxPos) - 8)
-			if (!(staves[ei].layerWithNext && allowLayering !== false)) break
+			if (!(staves[ei].layerWithNext && allowLayering !== false) && !opensCollapsed(staves[ei])) break
 		}
 	}
 	var initialOffset = Math.max(fs * 4, (titleBottom || 0) + fs * 0.3 + above * halfSpace + fs)
@@ -3794,9 +3850,20 @@ function computeSystemTopClearance(staves, includeOpening) {
 	var firstY = getStaffY(0)
 	var above = 8
 	for (var si = 0; si < staves.length && si < currentExtents.length; si++) {
-		if (getStaffY(si) === firstY) above = Math.max(above, includeOpening ? currentExtents[si].headMax : currentExtents[si].maxPos)
+		// Staves under one that opens collapsed may stand at the top of a system
+		var atTop = getStaffY(si) === firstY || staves.slice(0, si).every(function(st) { return opensCollapsed(st) })
+		if (atTop) above = Math.max(above, includeOpening ? currentExtents[si].headMax : currentExtents[si].maxPos)
 	}
 	return (above - 8) * (fs / 8)
+}
+
+/** Whether a staff's first bar holds a Collapse boundary (hidden from the first system). */
+function opensCollapsed(stave) {
+	for (var t of stave.tokens || []) {
+		if (t.type === 'Barline') return false
+		if (t.type === 'Boundary' && t.style === 'Collapse') return true
+	}
+	return false
 }
 
 function getStaffY(staffIndex) {
@@ -4281,6 +4348,7 @@ function layoutToken(token, tokenIndex, staveIndex, cursor) {
 				{ font: 'bold ' + Math.round(getFontSize() * 0.43) + 'px ' + getMusicTextFamily() }
 			)
 			cursor.posGlyph(text)
+			text._systemMark = true  // stays shown when its staff collapses (applyCollapse)
 			drawing.add(text)
 			break
 		case 'Dynamic':

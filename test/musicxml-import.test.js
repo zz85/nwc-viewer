@@ -1355,7 +1355,7 @@ export async function unzip(buffer) {
 		expect(barlines.map(t => t.tickValue)).toEqual([1])
 	})
 
-	it('handles multi-voice with backup/forward', async () => {
+	it('lays the voices of a staff as layered staves, each in time order', async () => {
 		await setup()
 		const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <score-partwise version="4.0">
@@ -1373,21 +1373,239 @@ export async function unzip(buffer) {
       <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><type>half</type><voice>2</voice></note>
       <note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><type>half</type><voice>2</voice></note>
     </measure>
+    <measure number="2">
+      <note><pitch><step>F</step><octave>5</octave></pitch><duration>4</duration><type>whole</type><voice>1</voice></note>
+    </measure>
   </part>
 </score-partwise>`
 
 		const result = await parseMusicXML(xml, 'test.musicxml')
-		expect(result.score.staves.length).toBe(1)
-		const notes = result.score.staves[0].tokens.filter(t => t.type === 'Note')
-		// Should have all 3 notes (voice 1 + voice 2)
-		expect(notes.length).toBe(3)
-		expect(notes[0].name).toBe('E')  // voice 1: whole
-		expect(notes[1].name).toBe('C')  // voice 2: half
-		expect(notes[2].name).toBe('D')  // voice 2: half
+		// One staff per voice, layered (drawn at the same height), under one name
+		expect(result.score.allowLayering).toBe(true)
+		expect(result.score.staves.length).toBe(2)
+		const [v1, v2] = result.score.staves
+		expect(v1.layerWithNext).toBe(true)
+		expect(v2.layerWithNext).toBe(false)
+		expect(v1.staff_name).toBe('Piano voice 1')
+		expect(v2.staff_name).toBe('Piano voice 2')
 
-		// Voice 2 notes should start at tick 0 (after backup)
-		expect(notes[1].tickValue).toBe(0)
-		expect(notes[2].tickValue).toBe(0.5)
+		// Voice 1: the two wholes; voice 2: the two halves at ticks 0 and 0.5
+		expect(v1.tokens.filter(t => t.type === 'Note').map(t => [t.name, t.tickValue])).toEqual([['E', 0], ['F', 1]])
+		expect(v2.tokens.filter(t => t.type === 'Note').map(t => [t.name, t.tickValue])).toEqual([['C', 0], ['D', 0.5]])
+
+		// Both carry the clef, signatures and every barline, so the layout
+		// aligns them bar by bar; voice 2 has no notes in bar 2 and no filler
+		for (const st of [v1, v2]) {
+			expect(st.tokens.filter(t => t.type === 'Barline').map(t => t.tickValue)).toEqual([1, 2])
+			expect(st.tokens.filter(t => t.type === 'Clef').length).toBe(1)
+			expect(st.tokens.filter(t => t.type === 'KeySignature').length).toBe(1)
+			expect(st.tokens.filter(t => t.type === 'TimeSignature').length).toBe(1)
+		}
+		// The copies are distinct objects: the layout writes positions onto tokens
+		expect(v1.tokens.find(t => t.type === 'Barline')).not.toBe(v2.tokens.find(t => t.type === 'Barline'))
+
+		// Each voice's tokens never go back in time
+		for (const st of result.score.staves) {
+			let last = -1
+			for (const t of st.tokens) {
+				if (t.tabValue === undefined) continue
+				expect(t.tabValue).toBeGreaterThanOrEqual(last)
+				last = t.tabValue
+			}
+		}
+	})
+
+	it('puts a mid-bar clef and a direction met after a backup at their time in every voice', async () => {
+		await setup()
+		const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>E</step><octave>5</octave></pitch><duration>2</duration><type>half</type><voice>1</voice></note>
+      <attributes><clef><sign>F</sign><line>4</line></clef></attributes>
+      <note><pitch><step>E</step><octave>3</octave></pitch><duration>2</duration><type>half</type><voice>1</voice></note>
+      <backup><duration>4</duration></backup>
+      <direction placement="below"><direction-type><dynamics><p/></dynamics></direction-type></direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>whole</type><voice>2</voice></note>
+    </measure>
+  </part>
+</score-partwise>`
+		const result = await parseMusicXML(xml, 'test.musicxml')
+		const [v1, v2] = result.score.staves
+		// Voice 2's whole note at tick 0 comes before the clef change at tick 0.5
+		const v2Order = v2.tokens.filter(t => t.type === 'Note' || t.type === 'Clef').map(t => t.type + '@' + t.tabValue)
+		expect(v2Order).toEqual(['Clef@0', 'Note@0', 'Clef@0.5'])
+		// The dynamic, written after the backup, sits at tick 0 before voice 1's first note
+		const dyn = v1.tokens.findIndex(t => t.type === 'Dynamic')
+		const firstNote = v1.tokens.findIndex(t => t.type === 'Note')
+		expect(v1.tokens[dyn].tickValue).toBe(0)
+		expect(dyn).toBeLessThan(firstNote)
+		// Dynamics are drawn once but every voice plays them (hidden copies)
+		const v2Dyn = v2.tokens.find(t => t.type === 'Dynamic')
+		expect(v2Dyn.Visibility).toBe('Never')
+		expect(v2Dyn.dynamic).toBe('p')
+	})
+
+	it('keeps a backup inside the measure and snaps a rounding sliver onto its start', async () => {
+		await setup()
+		// Voice 1 is a septuplet of 16ths rounded to whole divisions (7 x 69 =
+		// 483 of 480), so the exporter's backup of a written bar lands short
+		// of the start, then the whole bar is backed up again from there
+		const sept = step => `<note><pitch><step>${step}</step><octave>5</octave></pitch><duration>69</duration><voice>1</voice><type>16th</type><time-modification><actual-notes>7</actual-notes><normal-notes>4</normal-notes></time-modification></note>`
+		const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>480</divisions><time><beats>1</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      ${['C','D','E','F','G','A','B'].map(sept).join('')}
+      <backup><duration>480</duration></backup>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>480</duration><voice>2</voice><type>quarter</type></note>
+      <backup><duration>960</duration></backup>
+      <note><pitch><step>A</step><octave>3</octave></pitch><duration>480</duration><voice>3</voice><type>quarter</type></note>
+    </measure>
+  </part>
+</score-partwise>`
+		const result = await parseMusicXML(xml, 'test.musicxml')
+		const [, v2, v3] = result.score.staves
+		expect(v2.tokens.find(t => t.type === 'Note').tickValue).toBe(0)
+		expect(v3.tokens.find(t => t.type === 'Note').tickValue).toBe(0)
+	})
+
+	it('draws accidentals where the file writes <accidental>, and sounds every <alter>', async () => {
+		await setup()
+		const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><key><fifths>1</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>F</step><alter>1</alter><octave>5</octave></pitch><duration>1</duration><type>quarter</type></note>
+      <note><pitch><step>F</step><alter>0</alter><octave>5</octave></pitch><duration>1</duration><type>quarter</type><accidental>natural</accidental></note>
+      <note><pitch><step>C</step><alter>1</alter><octave>5</octave></pitch><duration>1</duration><type>quarter</type><accidental>sharp</accidental></note>
+      <note><pitch><step>C</step><alter>1</alter><octave>5</octave></pitch><duration>1</duration><type>quarter</type></note>
+    </measure>
+  </part>
+</score-partwise>`
+		const result = await parseMusicXML(xml, 'test.musicxml')
+		const notes = result.score.staves[0].tokens.filter(t => t.type === 'Note')
+		// F# in G major: sounds sharp, no accidental drawn
+		expect(notes[0].accidentalValue).toBe('#')
+		expect(notes[0].accidental).toBe('')
+		// F natural: a natural sign
+		expect(notes[1].accidentalValue).toBeUndefined()
+		expect(notes[1].accidental).toBe('n')
+		// C#: drawn on the first, not on the repeat in the bar
+		expect(notes[2].accidental).toBe('#')
+		expect(notes[3].accidental).toBe('')
+		expect(notes[3].accidentalValue).toBe('#')
+	})
+
+	it('shows every alteration in a file that writes no <accidental>', async () => {
+		await setup()
+		const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.0">
+  <part-list><score-part id="P1"><part-name>Flute</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>B</step><alter>-1</alter><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>`
+		const result = await parseMusicXML(xml, 'test.musicxml')
+		const note = result.score.staves[0].tokens.find(t => t.type === 'Note')
+		expect(note.accidental).toBe('b')
+		expect(note.accidentalValue).toBe('b')
+	})
+
+	it('carries the tuplet ratio on its notes, and whether its number is shown', async () => {
+		await setup()
+		const six = (step, extra = '') => `<note><pitch><step>${step}</step><octave>4</octave></pitch><duration>80</duration><voice>1</voice><type>16th</type><time-modification><actual-notes>6</actual-notes><normal-notes>4</normal-notes></time-modification>${extra}</note>`
+		const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>480</divisions><time><beats>2</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      ${six('C', '<notations><tuplet type="start"/></notations>')}${six('D')}${six('E')}${six('F')}${six('G')}${six('A', '<notations><tuplet type="stop"/></notations>')}
+      ${six('C', '<notations><tuplet type="start" show-number="none"/></notations>')}${six('D')}${six('E')}${six('F')}${six('G')}${six('A', '<notations><tuplet type="stop"/></notations>')}
+    </measure>
+  </part>
+</score-partwise>`
+		const result = await parseMusicXML(xml, 'test.musicxml')
+		const notes = result.score.staves[0].tokens.filter(t => t.type === 'Note')
+		expect(notes.map(n => n.triplet)).toEqual([1, 2, 2, 2, 2, 3, 1, 2, 2, 2, 2, 3])
+		expect(notes.every(n => n.tupletNum === 6)).toBe(true)
+		expect(notes[0].tupletShow).toBe(true)
+		expect(notes[6].tupletShow).toBe(false)
+	})
+
+	it('hides an empty staff of a three-staff part from the systems it rests through', async () => {
+		await setup()
+		const whole = (step, octave, staff, voice) => `<note><pitch><step>${step}</step><octave>${octave}</octave></pitch><duration>4</duration><type>whole</type><voice>${voice}</voice><staff>${staff}</staff></note>`
+		const rest = (staff, voice) => `<note><rest measure="yes"/><duration>4</duration><voice>${voice}</voice><staff>${staff}</staff></note>`
+		const bar = (n, top) => `<measure number="${n}">${n === 1 ? '<attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><staves>3</staves><clef number="1"><sign>G</sign><line>2</line></clef><clef number="2"><sign>G</sign><line>2</line></clef><clef number="3"><sign>F</sign><line>4</line></clef></attributes>' : ''}
+      ${top ? whole('C', 6, 1, 1) : rest(1, 1)}<backup><duration>4</duration></backup>
+      ${whole('E', 5, 2, 5)}<backup><duration>4</duration></backup>
+      ${whole('C', 3, 3, 9)}</measure>`
+		const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">${bar(1, false)}${bar(2, false)}${bar(3, true)}${bar(4, false)}</part>
+</score-partwise>`
+		const result = await parseMusicXML(xml, 'test.musicxml')
+		expect(result.score.staves.length).toBe(3)
+		const marks = st => st.tokens.filter(t => t.type === 'Boundary').map(t => t.style + '@' + t.tickValue)
+		// Top staff: collapsed from bar 1, shown again in bar 3, collapsed from bar 4
+		expect(marks(result.score.staves[0])).toEqual(['Collapse@0', 'EndCollapse@2', 'Collapse@3'])
+		// The other staves have notes throughout
+		expect(marks(result.score.staves[1])).toEqual([])
+		expect(marks(result.score.staves[2])).toEqual([])
+		// A brace spans the part
+		expect(result.score.staves.map(st => st.braceWithNext)).toEqual([true, true, false])
+	})
+
+	it('keeps every staff of a two-staff part, resting hands included', async () => {
+		await setup()
+		const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves><clef number="1"><sign>G</sign><line>2</line></clef><clef number="2"><sign>F</sign><line>4</line></clef></attributes>
+      <note><rest measure="yes"/><duration>4</duration><voice>1</voice><staff>1</staff></note>
+      <backup><duration>4</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><type>whole</type><voice>5</voice><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>`
+		const result = await parseMusicXML(xml, 'test.musicxml')
+		expect(result.score.staves[0].tokens.some(t => t.type === 'Boundary')).toBe(false)
+	})
+
+	it('places a tempo above the staff and a dynamic by its placement', async () => {
+		await setup()
+		const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <direction placement="above"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>69</per-minute></metronome></direction-type></direction>
+      <direction placement="below"><direction-type><dynamics><mf/></dynamics></direction-type></direction>
+      <direction placement="above"><direction-type><dynamics><p/></dynamics></direction-type></direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>`
+		const result = await parseMusicXML(xml, 'test.musicxml')
+		const tokens = result.score.staves[0].tokens
+		expect(tokens.find(t => t.type === 'Tempo').position).toBe(11)
+		const dyns = tokens.filter(t => t.type === 'Dynamic')
+		expect(dyns.map(d => [d.dynamic, d.position])).toEqual([['mf', -13], ['p', 11]])
 	})
 })
 

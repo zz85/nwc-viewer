@@ -250,7 +250,8 @@ function buildScoreResult(root, info, staves) {
 		},
 		info,
 		score: {
-			allowLayering: false,
+			// Voices of one staff are layered staves (convertPart)
+			allowLayering: true,
 			staves,
 		},
 		_source: 'musicxml',
@@ -269,15 +270,16 @@ function convertPartsToStaves(partMetas, getMeasureEls) {
 		const measureEls = getMeasureEls(meta, pi)
 		const staffCount = detectStaffCount(measureEls)
 
-		if (staffCount > 1) {
-			for (let s = 1; s <= staffCount; s++) {
-				const staff = convertPart(measureEls, meta, pi, partMetas.length, s, staffCount)
-				staff.braceWithNext = s < staffCount
-				staves.push(staff)
-			}
-		} else {
-			staves.push(convertPart(measureEls, meta, pi, partMetas.length, 1, 1))
+		// Each MusicXML staff becomes one layered staff per voice (see
+		// convertPart); a brace spans the whole part's staves.
+		const partStaves = []
+		for (let s = 1; s <= staffCount; s++) {
+			partStaves.push(...convertPart(measureEls, meta, pi, partMetas.length, s, staffCount))
 		}
+		if (staffCount > 1) {
+			for (let i = 0; i < partStaves.length - 1; i++) partStaves[i].braceWithNext = true
+		}
+		staves.push(...partStaves)
 	}
 	return staves
 }
@@ -378,7 +380,18 @@ function detectStaffCount(measureEls) {
 // ---------------------------------------------------------------------------
 
 /**
- * Convert an array of measure-like elements to a staff object.
+ * Convert an array of measure-like elements to the staves of one MusicXML
+ * staff: one layered staff per voice, in voice-number order.
+ *
+ * MusicXML writes a staff's voices one after another inside each measure,
+ * stepping the cursor back with <backup>. Notably lays a staff's tokens out
+ * in order, so a second voice appended after the first would come out
+ * after it in x and play out of order. NWC's model for simultaneous voices
+ * is layered staves (layerWithNext, drawn at the same height), which the
+ * layout aligns by time, so each voice becomes its own staff here. Clefs,
+ * key and time signatures and barlines go on every voice's staff;
+ * directions (dynamics, tempo, pedal...) on the first one only.
+ *
  * In partwise format, these are <measure> elements from a <part>.
  * In timewise format, these are <part> elements from each <measure>.
  * @param {Array<Element>} measureEls - Array of elements to process as measures
@@ -387,9 +400,19 @@ function detectStaffCount(measureEls) {
  * @param {number} totalParts - Total number of parts
  * @param {number} staffNum - Which staff (1-indexed) for multi-staff parts
  * @param {number} staffCount - Total staves in this part
+ * @returns {Array<Object>} the staff objects, one per voice
  */
 function convertPart(measureEls, meta, partIndex, totalParts, staffNum, staffCount) {
-	const tokens = []
+	const voiceIds = collectVoices(measureEls, staffNum, staffCount)
+	const voices = voiceIds.map(id => ({
+		id,
+		tokens: [],
+		lyrics: [],
+		tripletState: 0,   // 0=none, 1=start set, 2=middle, 3=end set
+		tupletNum: 3,      // actual-notes of the tuplet in progress
+		tupletShow: true,  // whether its numeral is shown
+	}))
+	const voiceById = new Map(voices.map(v => [v.id, v]))
 
 	// Running state across measures
 	const state = {
@@ -403,43 +426,127 @@ function convertPart(measureEls, meta, partIndex, totalParts, staffNum, staffCou
 		hadInitialClef: false,
 		hadInitialTimeSig: false,
 		hadInitialKeySig: false,
-		tripletState: 0,   // 0=none, 1=start set, 2=middle, 3=end set
 		staffNum,          // which staff we're extracting (1-indexed)
 		staffCount,
-		lyrics: [],
+		voices,
+		voiceById,
+		// Files that write <accidental> say which alterations are drawn
+		hasAccidentalElements: measureEls.some(el => el.getElementsByTagName('accidental').length > 0),
+		// Bars with no note on this staff, for the collapse boundaries
+		barHasNotes: staffCount >= HIDE_EMPTY_STAVES_FROM ? measureEls.map(el => measureHasNotes(el, staffNum, staffCount)) : null,
 	}
 
 	const totalMeasures = measureEls.length
 
 	for (let mi = 0; mi < totalMeasures; mi++) {
-		convertMeasure(measureEls[mi], state, tokens, mi, totalMeasures)
+		convertMeasure(measureEls[mi], state, mi, totalMeasures)
 	}
 
-	// --- Ensure initial tokens exist ---
-	ensureInitialTokens(state, tokens)
+	return voices.map((voice, vi) => {
+		// --- Ensure initial tokens exist ---
+		ensureInitialTokens(state, voice.tokens)
 
-	return {
-		staff_name: staffCount > 1
-			? `${meta.partName} (staff ${staffNum})`
-			: meta.partName,
-		staff_label: meta.partAbbrev,
-		group_name: '',
-		channel: meta.channel,
-		patchName: meta.patchName,
+		let staffName = staffCount > 1 ? `${meta.partName} (staff ${staffNum})` : meta.partName
+		if (voices.length > 1) staffName += ` voice ${vi + 1}`
 
-		bracketWithNext: false,
-		braceWithNext: false,
-		connectBarsWithNext: true,
-		layerWithNext: false,
+		return {
+			staff_name: staffName,
+			staff_label: meta.partAbbrev,
+			group_name: '',
+			channel: meta.channel,
+			patchName: meta.patchName,
 
-		boundaryTop: -12,
-		boundaryBottom: 12,
-		endingBar: 0,
-		lines: 5,
-		lyrics: state.lyrics,
-		tokens,
-	}
+			bracketWithNext: false,
+			braceWithNext: false,
+			connectBarsWithNext: true,
+			layerWithNext: vi < voices.length - 1,
+
+			boundaryTop: -12,
+			boundaryBottom: 12,
+			endingBar: 0,
+			lines: 5,
+			lyrics: voice.lyrics,
+			tokens: voice.tokens,
+		}
+	})
 }
+
+/**
+ * The voices used on a staff, in numeric order: the <voice> of each note
+ * on it ('1' where a note has none), so a staff with no notes has one.
+ */
+function collectVoices(measureEls, staffNum, staffCount) {
+	const ids = new Set()
+	for (const measureEl of measureEls) {
+		const noteEls = measureEl.getElementsByTagName('note')
+		for (let i = 0; i < noteEls.length; i++) {
+			if (!noteOnStaff(noteEls[i], staffNum, staffCount)) continue
+			ids.add(xmlText(noteEls[i], 'voice') || '1')
+		}
+	}
+	if (ids.size === 0) ids.add('1')
+	return [...ids].sort((a, b) => (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0) || (a < b ? -1 : 1))
+}
+
+/** Whether a note belongs to the staff being extracted (default staff 1). */
+function noteOnStaff(noteEl, staffNum, staffCount) {
+	if (staffCount <= 1) return true
+	const staffText = xmlText(noteEl, 'staff')
+	return (staffText ? parseInt(staffText, 10) : 1) === staffNum
+}
+
+/** The voice stream a note goes to: its <voice>, else the first. */
+function voiceOf(noteEl, state) {
+	return state.voiceById.get(xmlText(noteEl, 'voice') || '1') || state.voices[0]
+}
+
+/** Whether a measure has a pitched or unpitched note (not only rests) on the staff. */
+function measureHasNotes(measureEl, staffNum, staffCount) {
+	const noteEls = measureEl.getElementsByTagName('note')
+	for (let i = 0; i < noteEls.length; i++) {
+		const n = noteEls[i]
+		if (!noteOnStaff(n, staffNum, staffCount)) continue
+		if (n.getElementsByTagName('rest').length === 0) return true
+	}
+	return false
+}
+
+/**
+ * Push a token that every voice of the staff carries (clef, key and time
+ * signatures, barlines, boundaries), as its own copy on each: the layout
+ * writes positions onto tokens.
+ */
+function pushShared(state, token) {
+	const voices = state.voices
+	voices[0].tokens.push(token)
+	for (let i = 1; i < voices.length; i++) voices[i].tokens.push({ ...token })
+}
+
+/** The first voice's tokens, where directions and other marks go. */
+function mainTokens(state) {
+	return state.voices[0].tokens
+}
+
+/**
+ * Give the other voices of the staff a hidden copy of a mark playback
+ * reads (a dynamic, a pedal), so every layer plays at the staff's dynamic
+ * while the mark is drawn once, on the first voice.
+ */
+function shareForPlayback(state, token) {
+	if (token.type !== 'Dynamic' && token.type !== 'Pedal') return
+	const voices = state.voices
+	for (let i = 1; i < voices.length; i++) voices[i].tokens.push({ ...token, Visibility: 'Never' })
+}
+
+/**
+ * Parts with this many staves or more hide a staff from the systems where
+ * it has no notes, as MuseScore's "hide empty staves" does for the extra
+ * staff of a three-staff piano part. MusicXML doesn't carry that setting,
+ * and two-staff parts keep every staff, since a resting hand stays on the
+ * page. Collapse marks the first empty bar of a run, EndCollapse the bar
+ * the notes return in (NWC Boundary semantics, see computeCollapse).
+ */
+const HIDE_EMPTY_STAVES_FROM = 3
 
 // ---------------------------------------------------------------------------
 // Measure Conversion
@@ -448,9 +555,8 @@ function convertPart(measureEls, meta, partIndex, totalParts, staffNum, staffCou
 /**
  * Convert a single <measure> element.
  */
-function convertMeasure(measureEl, state, tokens, measureIndex, totalMeasures) {
+function convertMeasure(measureEl, state, measureIndex, totalMeasures) {
 	const isLastMeasure = measureIndex === totalMeasures - 1
-	let hasLeftBarline = false
 	let hasRightBarline = false
 
 	// The measure ends where its longest voice does (MusicXML measures
@@ -458,6 +564,16 @@ function convertMeasure(measureEl, state, tokens, measureIndex, totalMeasures) {
 	const start = state.tickCounter.clone()
 	let furthest = start.clone()
 	const rightBarlines = []
+	const firstIndex = state.voices.map(v => v.tokens.length)
+	state.measureStart = start
+
+	// Hide-empty-staves boundaries, first in the bar (see HIDE_EMPTY_STAVES_FROM)
+	const hasNotes = state.barHasNotes
+	if (hasNotes) {
+		const wasEmpty = measureIndex > 0 && !hasNotes[measureIndex - 1]
+		if (!hasNotes[measureIndex] && !wasEmpty) pushShared(state, makeBoundary('Collapse', state))
+		else if (hasNotes[measureIndex] && wasEmpty) pushShared(state, makeBoundary('EndCollapse', state))
+	}
 
 	const nodes = measureEl.childNodes
 	for (let i = 0; i < nodes.length; i++) {
@@ -467,10 +583,10 @@ function convertMeasure(measureEl, state, tokens, measureIndex, totalMeasures) {
 
 		switch (el.tagName) {
 			case 'attributes':
-				handleAttributes(el, state, tokens, measureIndex)
+				handleAttributes(el, state, measureIndex)
 				break
 			case 'note':
-				handleNote(el, state, tokens)
+				handleNote(el, state)
 				break
 			case 'direction': {
 				// Multi-staff parts emit each direction once per staff pass;
@@ -481,14 +597,18 @@ function convertMeasure(measureEl, state, tokens, measureIndex, totalMeasures) {
 					const dirStaff = dirStaffText ? parseInt(dirStaffText, 10) : 1
 					if (dirStaff !== state.staffNum) break
 				}
-				handleDirection(el, state, tokens)
+				{
+					const tokens = mainTokens(state)
+					const before = tokens.length
+					handleDirection(el, state, tokens)
+					for (let k = before; k < tokens.length; k++) shareForPlayback(state, tokens[k])
+				}
 				break
 			}
 			case 'barline': {
 				const location = el.getAttribute('location') || 'right'
 				if (location === 'left') {
-					hasLeftBarline = true
-					handleBarline(el, state, tokens, location)
+					handleBarline(el, state, location)
 				} else {
 					// placed once the measure's end is known (endMeasure)
 					hasRightBarline = true
@@ -507,17 +627,60 @@ function convertMeasure(measureEl, state, tokens, measureIndex, totalMeasures) {
 
 	if (state.tickCounter.greaterThan(furthest)) furthest = state.tickCounter.clone()
 	endMeasure(state, start, furthest, measureEl.getAttribute('implicit') === 'yes')
-	for (const [el, location] of rightBarlines) handleBarline(el, state, tokens, location)
+	for (const [el, location] of rightBarlines) handleBarline(el, state, location)
 
 	// Emit implicit barline at measure boundary (if no explicit right barline)
 	if (!hasRightBarline) {
 		if (isLastMeasure) {
 			// Final barline (section close)
-			tokens.push(makeBarline(3, state.tickCounter, state.tabCounter))
+			pushShared(state, makeBarline(3, state.tickCounter, state.tabCounter))
 		} else {
 			// Normal barline
-			tokens.push(makeBarline(0, state.tickCounter, state.tabCounter))
+			pushShared(state, makeBarline(0, state.tickCounter, state.tabCounter))
 		}
+	}
+
+	// Each voice's tokens in time order: a mid-bar clef or a direction met
+	// after a <backup> was pushed after notes that come later in another
+	// voice's stream (or, for a direction, in the first voice's).
+	for (let vi = 0; vi < state.voices.length; vi++) {
+		sortMeasureTokens(state.voices[vi].tokens, firstIndex[vi])
+	}
+}
+
+/**
+ * Where a token sorts among others at its time: barlines first (a left
+ * repeat barline before the bar's key change), then items that take no
+ * time (clefs, signatures, boundaries, directions), then notes and rests,
+ * whose own order (grace notes before their note) the stable sort keeps.
+ */
+function timeRank(token) {
+	if (token.type === 'Barline') return -1
+	if (token.type === 'Note' || token.type === 'Chord' || token.type === 'Rest' || token.type === 'RestChord') return 1
+	return 0
+}
+
+/** Stable-sort tokens[from..] by (tabValue, timeRank), in place. */
+function sortMeasureTokens(tokens, from) {
+	let sorted = true
+	for (let i = from + 1; i < tokens.length && sorted; i++) {
+		const a = tokens[i - 1], b = tokens[i]
+		if (a.tabValue > b.tabValue || (a.tabValue === b.tabValue && timeRank(a) > timeRank(b))) sorted = false
+	}
+	if (sorted) return
+	const slice = tokens.slice(from)
+	slice.sort((a, b) => (a.tabValue - b.tabValue) || (timeRank(a) - timeRank(b)))
+	for (let i = 0; i < slice.length; i++) tokens[from + i] = slice[i]
+}
+
+/** An NWC-style Boundary token (Collapse, EndCollapse, NewSystem) at the cursor. */
+function makeBoundary(style, state) {
+	return {
+		type: 'Boundary',
+		style,
+		tickValue: state.tickCounter.value(),
+		tabValue: state.tabCounter.value(),
+		tabUntilValue: state.tabCounter.value(),
 	}
 }
 
@@ -550,7 +713,7 @@ function endMeasure(state, start, end, implicit) {
 // Attributes Handler
 // ---------------------------------------------------------------------------
 
-function handleAttributes(attrEl, state, tokens, measureIndex) {
+function handleAttributes(attrEl, state, measureIndex) {
 	// Divisions (affects duration calculation)
 	const divText = xmlText(attrEl, 'divisions')
 	if (divText) {
@@ -592,7 +755,7 @@ function handleAttributes(attrEl, state, tokens, measureIndex) {
 			tabValue: state.tabCounter.value(),
 			tabUntilValue: state.tabCounter.value(),
 		}
-		tokens.push(token)
+		pushShared(state, token)
 
 		if (measureIndex === 0) state.hadInitialClef = true
 	}
@@ -610,7 +773,7 @@ function handleAttributes(attrEl, state, tokens, measureIndex) {
 		token.tickValue = state.tickCounter.value()
 		token.tabValue = state.tabCounter.value()
 		token.tabUntilValue = state.tabCounter.value()
-		tokens.push(token)
+		pushShared(state, token)
 
 		if (measureIndex === 0) state.hadInitialKeySig = true
 	}
@@ -640,7 +803,7 @@ function handleAttributes(attrEl, state, tokens, measureIndex) {
 			tabValue: state.tabCounter.value(),
 			tabUntilValue: state.tabCounter.value(),
 		}
-		tokens.push(token)
+		pushShared(state, token)
 
 		if (measureIndex === 0) state.hadInitialTimeSig = true
 	}
@@ -650,29 +813,35 @@ function handleAttributes(attrEl, state, tokens, measureIndex) {
 // Note Handler
 // ---------------------------------------------------------------------------
 
-function handleNote(noteEl, state, tokens) {
+/** Map MusicXML <accidental> text to the accidental drawn before a note */
+const ACCIDENTAL_TEXT = {
+	'sharp': '#', 'flat': 'b', 'natural': 'n',
+	'double-sharp': 'x', 'sharp-sharp': 'x', 'flat-flat': 'v',
+	// Microtonal and bracketed forms shown as their nearest plain sign
+	'natural-sharp': '#', 'natural-flat': 'b',
+	'quarter-sharp': '#', 'quarter-flat': 'b',
+	'three-quarters-sharp': 'x', 'three-quarters-flat': 'v',
+}
+
+function handleNote(noteEl, state) {
 	const isRest = noteEl.getElementsByTagName('rest').length > 0
 	const isChord = noteEl.getElementsByTagName('chord').length > 0
 	const isGrace = noteEl.getElementsByTagName('grace').length > 0
 
 	// Multi-staff: skip notes not on our staff
-	if (state.staffCount > 1) {
-		const staffText = xmlText(noteEl, 'staff')
-		const noteStaff = staffText ? parseInt(staffText, 10) : 1
-		if (noteStaff !== state.staffNum) {
-			// Advance timing for non-chord, non-grace notes/rests
-			// (chord members share timing; grace notes don't advance)
-			if (!isChord && !isGrace) {
-				advanceTiming(noteEl, state)
-			}
-			return
+	if (!noteOnStaff(noteEl, state.staffNum, state.staffCount)) {
+		// Advance timing for non-chord, non-grace notes/rests
+		// (chord members share timing; grace notes don't advance)
+		if (!isChord && !isGrace) {
+			advanceTiming(noteEl, state)
 		}
+		return
 	}
 
-	// Voice filtering for multi-staff parts only: the <staff> element already
-	// filters by staff number above. For single-staff parts, accept all voices
-	// since backup/forward handles tick positioning for secondary voices.
-	// For multi-staff: accept all voices that passed the staff filter above.
+	// Each voice has its own token stream (a layered staff); the shared
+	// cursor, moved by <backup>/<forward>, gives every note its time.
+	const voice = voiceOf(noteEl, state)
+	const tokens = voice.tokens
 
 	// --- Duration ---
 	const typeText = xmlText(noteEl, 'type')
@@ -746,22 +915,34 @@ function handleNote(noteEl, state, tokens) {
 			else if (slurType === 'continue') slur = 3
 		}
 
-		// Tuplet
+		// Tuplet: the outermost (number 1, or the first) of a nested set
 		const tupletEls = notationsEl.getElementsByTagName('tuplet')
 		if (tupletEls.length > 0) {
-			const tupType = tupletEls[0].getAttribute('type')
-			if (tupType === 'start') state.tripletState = 1
-			else if (tupType === 'stop') state.tripletState = 3
+			let tupletEl = tupletEls[0]
+			for (let i = 0; i < tupletEls.length; i++) {
+				if ((tupletEls[i].getAttribute('number') || '1') === '1') { tupletEl = tupletEls[i]; break }
+			}
+			const tupType = tupletEl.getAttribute('type')
+			if (tupType === 'start') {
+				voice.tripletState = 1
+				voice.tupletShow = tupletEl.getAttribute('show-number') !== 'none'
+			} else if (tupType === 'stop') voice.tripletState = 3
 		}
 	}
 
-	// Triplet tracking via time-modification
-	const hasTimeMod = noteEl.getElementsByTagName('time-modification').length > 0
-	if (hasTimeMod) {
-		if (state.tripletState === 1) { triplet = 1; state.tripletState = 2 }
-		else if (state.tripletState === 3) { triplet = 3; state.tripletState = 0 }
-		else { triplet = 2 }
+	// Tuplet tracking via time-modification: the group's ratio comes with
+	// each of its notes, so a group without start/stop notations still gets
+	// its number.
+	const timeModEl = noteEl.getElementsByTagName('time-modification')[0]
+	if (timeModEl) {
+		const actual = xmlInt(timeModEl, 'actual-notes', 3)
+		if (voice.tripletState === 1) { triplet = 1; voice.tripletState = 2; voice.tupletNum = actual }
+		else if (voice.tripletState === 3) { triplet = 3; voice.tripletState = 0 }
+		else { triplet = 2; if (voice.tripletState === 0) voice.tupletNum = actual }
 	}
+	const tupletNum = triplet ? voice.tupletNum : undefined
+	const tupletShow = triplet ? voice.tupletShow : undefined
+	const hidden = noteEl.getAttribute('print-object') === 'no'
 
 	// --- Build token ---
 	if (isRest) {
@@ -772,6 +953,7 @@ function handleNote(noteEl, state, tokens) {
 				state.tickCounter, state.tabCounter
 			)
 			token.triplet = triplet
+			if (hidden) token.Visibility = 'Never'
 			tokens.push(token)
 		} else {
 			const durFraction = noteLength(noteEl, state, durType, dots)
@@ -782,6 +964,8 @@ function handleNote(noteEl, state, tokens) {
 				dots,
 				triplet,
 			}
+			if (tupletNum !== undefined) { token.tupletNum = tupletNum; token.tupletShow = tupletShow }
+			if (hidden) token.Visibility = 'Never'
 			if (!isGrace) {
 				setTiming(token, durFraction, state.tickCounter, state.tabCounter)
 			} else {
@@ -804,8 +988,22 @@ function handleNote(noteEl, state, tokens) {
 	const octave = xmlInt(pitchEl, 'octave', 4)
 	const position = computePosition(step, octave, state.currentClef, state.currentClefOctave)
 
-	const accidental = ALTER_TO_ACCIDENTAL[String(alter)] || ''
-	const accidentalValue = accidental || undefined
+	// What sounds (accidentalValue, from <alter>) and what is drawn
+	// (accidental, from <accidental>, which the engraver wrote only where
+	// the key signature or the bar doesn't already imply it) are separate
+	// in MusicXML; a file without <accidental> elements falls back to
+	// showing every alteration.
+	const accidentalValue = ALTER_TO_ACCIDENTAL[String(alter)] || undefined
+	const accidentalEl = noteEl.getElementsByTagName('accidental')[0]
+	let accidental
+	if (accidentalEl) {
+		const text = accidentalEl.textContent.trim()
+		accidental = ACCIDENTAL_TEXT[text] ?? (accidentalValue || '')
+	} else if (state.hasAccidentalElements) {
+		accidental = ''
+	} else {
+		accidental = accidentalValue || ''
+	}
 
 	if (isChord) {
 		// This note belongs to the previous token's chord
@@ -906,6 +1104,8 @@ function handleNote(noteEl, state, tokens) {
 		tenuto,
 		lyricSyllable: 0,
 	}
+	if (tupletNum !== undefined) { token.tupletNum = tupletNum; token.tupletShow = tupletShow }
+	if (hidden) token.Visibility = 'Never'
 
 	if (isGrace) {
 		token.tickValue = state.tickCounter.value()
@@ -928,8 +1128,8 @@ function handleNote(noteEl, state, tokens) {
 		if (!text) continue
 
 		const prefix = (syllabic === 'middle' || syllabic === 'end') ? '-' : ''
-		if (!state.lyrics[verseNum]) state.lyrics[verseNum] = []
-		state.lyrics[verseNum].push(prefix + text)
+		if (!voice.lyrics[verseNum]) voice.lyrics[verseNum] = []
+		voice.lyrics[verseNum].push(prefix + text)
 	}
 }
 
@@ -972,6 +1172,13 @@ function advanceTiming(noteEl, state) {
 // ---------------------------------------------------------------------------
 // Direction Handler
 // ---------------------------------------------------------------------------
+
+/** NWC-style staff position of a direction: 11 above the staff, -13 below. */
+function directionPosition(dirEl, defaultBelow) {
+	const placement = dirEl.getAttribute('placement')
+	const below = placement ? placement === 'below' : defaultBelow
+	return below ? -13 : 11
+}
 
 function handleDirection(dirEl, state, tokens) {
 	// Check for sound element (tempo)
@@ -1052,7 +1259,7 @@ function handleDirection(dirEl, state, tokens) {
 							.join(' ')
 						tokens.push({
 							type: 'Tempo',
-							position: -7,
+							position: directionPosition(dirEl, false),
 							placement: 0,
 							duration: Math.round(bpm),
 							note: durCode,
@@ -1077,7 +1284,7 @@ function handleDirection(dirEl, state, tokens) {
 							tokens.push({
 								type: 'Dynamic',
 								dynamic: dynName,
-								position: 8,
+								position: directionPosition(dirEl, true),
 								style: DYNAMIC_STYLE_MAP[dynName] !== undefined ? DYNAMIC_STYLE_MAP[dynName] : 4,
 								tickValue: state.tickCounter.value(),
 								tabValue: state.tabCounter.value(),
@@ -1190,7 +1397,7 @@ function handleDirection(dirEl, state, tokens) {
 	if (soundTempo > 0) {
 		tokens.push({
 			type: 'Tempo',
-			position: -7,
+			position: directionPosition(dirEl, false),
 			placement: 0,
 			duration: Math.round(soundTempo),
 			note: 4,
@@ -1206,7 +1413,7 @@ function handleDirection(dirEl, state, tokens) {
 // Barline Handler
 // ---------------------------------------------------------------------------
 
-function handleBarline(barlineEl, state, tokens, location) {
+function handleBarline(barlineEl, state, location) {
 	const barStyle = xmlText(barlineEl, 'bar-style')
 	const repeatEl = barlineEl.getElementsByTagName('repeat')[0]
 	const endingEl = barlineEl.getElementsByTagName('ending')[0]
@@ -1239,7 +1446,7 @@ function handleBarline(barlineEl, state, tokens, location) {
 			token.repeat = times
 		}
 
-		tokens.push(token)
+		pushShared(state, token)
 	}
 
 	// Endings (volta brackets)
@@ -1255,7 +1462,7 @@ function handleBarline(barlineEl, state, tokens, location) {
 				bitmask |= (1 << (n - 1))
 			}
 
-			tokens.push({
+			mainTokens(state).push({
 				type: 'Ending',
 				repeat: bitmask,
 				style: bitmask,
@@ -1280,10 +1487,25 @@ function handleForward(el, state) {
 	}
 }
 
+/**
+ * Step the cursor back for the next voice, never before the measure's
+ * start: an exporter backs up by the written bar length, while the voice
+ * it wrote may be a rounded tuplet short of it, and a voice begun before
+ * the bar would sit before the barline. A landing within a 256th note of
+ * the start is the start: the sliver is the rounding of the voice just
+ * written, and would put the next voice's first note after the first
+ * voice's in the layout.
+ */
+const BACKUP_SNAP = new Fraction(1, 256)
+
 function handleBackup(el, state) {
 	const xmlDuration = xmlInt(el, 'duration', 0)
 	if (xmlDuration > 0 && state.currentDivisions > 0) {
-		const frac = new Fraction(xmlDuration, state.currentDivisions * 4)
+		let frac = new Fraction(xmlDuration, state.currentDivisions * 4)
+		if (state.measureStart) {
+			const room = state.tickCounter.clone().subtract(state.measureStart)
+			if (frac.greaterThan(room) || !room.clone().subtract(frac).greaterThanEquals(BACKUP_SNAP)) frac = room
+		}
 		state.tickCounter.subtract(frac)
 		state.tabCounter.subtract(frac)
 	}

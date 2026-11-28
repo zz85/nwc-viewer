@@ -1,5 +1,20 @@
 # Changelog
 
+### Unreleased
+
+#### MusicXML Import
+- The voices of a staff are layered staves (NWC's model), each in time order, so a second voice no longer comes out after the first in the bar or plays out of order; the playback cursor runs forward through tuplet-heavy piano scores (Tchaikovsky/Taneyev and Pletnev Pas de deux exports from MuseScore)
+- A `<backup>` never leaves the measure, and a rounding sliver from rounded tuplets snaps onto its start; a mid-bar clef or a direction written after a backup sits at its time in every voice
+- Accidentals are drawn where the file writes `<accidental>`; `<alter>` alone sets what sounds (F# in G major no longer carries a sharp)
+- Tuplets carry their ratio: sextuplets read 6, not 3; `show-number="none"` hides the numeral
+- Three-staff piano parts hide a staff from the systems where it only rests (MuseScore's hide empty staves), with the tempo mark moving to the top shown staff
+- Tempo marks sit above the staff, dynamics follow their `placement`; every voice plays the staff's dynamics
+
+#### Engraving & Layout
+- A note at a time between other staves' notes goes after the one that began before it (a melody at the beat under an odd tuplet), and an empty staff's barline lands past the other staves' notes
+- The sparse-system reflow keeps the first breaks where a packed system can't compress to the page width
+- System gaps and the first system's clearance read the staves shown in each system when staves collapse
+
 ### v2.6 - October 2026
 
 #### Interface

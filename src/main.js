@@ -418,6 +418,7 @@ const test_dot_quaver = {
 const playback = new PlaybackController()
 const highlighter = new PlaybackHighlighter(document.getElementById('score'))
 setPlaybackHighlighter(highlighter)
+window.playbackHighlighter = highlighter  // for the console and headless checks
 
 // Piano keyboard — placed between the score and the footer
 const pianoKeyboard = new PianoKeyboard(document.getElementById('container'))
@@ -1262,6 +1263,7 @@ document.getElementById('blank_button').onclick = () => {
 
 window.rerender = rerender
 window.processData = processData
+window.scoreManager = scoreManager  // for the console and headless checks
 window.setDataAndRender = setDataAndRender
 
 const PARSER_STORAGE_KEY = 'nwc_use_new_parser'

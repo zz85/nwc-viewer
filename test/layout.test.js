@@ -145,6 +145,64 @@ describe('Layout System', () => {
 // =============================================================================
 import { TickTracker } from '../src/layout/tick-tracker.js'
 
+describe('TickTracker time order across staves', () => {
+	function cursor(x, pad = 0) {
+		return { staveX: x, lastPadRight: pad }
+	}
+	// A timed token: a quarter from tab to tab + 0.25
+	function note(tab, dur = 0.25) {
+		return { tabValue: tab, tabUntilValue: tab + dur, durValue: { value: () => dur }, type: 'Note' }
+	}
+
+	test('a note at a time between the notes of another staff goes after the one that started before it', () => {
+		const tt = new TickTracker()
+		// Staff 0: a 5-tuplet of 16ths over a beat, at x 100, 120, 140, 160, 180 (glyph 10 wide)
+		for (let k = 0; k < 5; k++) tt.add(note(k * 0.05, 0.05), cursor(100 + k * 20 + 10))
+		// Staff 1: an eighth at the half-beat (0.125), which no tuplet note ends at.
+		// Its own cursor is at 100, behind the tuplet
+		const c = cursor(100)
+		tt.alignWithMax(note(0.125, 0.125), c)
+		// Past the glyph of the note at 0.10 (x 140..150), and before the one at 0.15 (x 160)
+		expect(c.staveX).toBeGreaterThanOrEqual(150)
+		expect(c.staveX).toBeLessThan(160)
+	})
+
+	test('a note at the same time as another staff\'s note shares its column', () => {
+		const tt = new TickTracker()
+		tt.add(note(0), cursor(50))
+		const c = cursor(10)
+		tt.alignWithMax(note(0), c)
+		expect(c.staveX).toBe(10)  // not pushed past the note it sounds with
+	})
+
+	test('half the room a note keeps after itself is kept before a later-starting note', () => {
+		const tt = new TickTracker(1.0)
+		tt.add(note(0, 0.5), cursor(60, 20))  // a half note, glyph ends at 60, pad 20
+		const c = cursor(0)
+		tt.alignWithMax(note(0.25), c)
+		expect(c.staveX).toBe(70)
+	})
+
+	test('a barline of an empty staff lands past the notes of the other staves', () => {
+		const tt = new TickTracker()
+		tt.add(note(0.75), cursor(300))  // the last beat of the bar on another staff
+		const c = cursor(40)
+		const bar = { tabValue: 1, tabUntilValue: 1, type: 'Barline' }
+		tt.alignBarline(bar, c)
+		expect(c.staveX).toBeGreaterThanOrEqual(300)
+	})
+
+	test('tokens registered out of time order still answer the greatest x before a time', () => {
+		const tt = new TickTracker()
+		tt.add(note(0.5), cursor(200))
+		tt.add(note(0.25), cursor(150))
+		tt.add(note(0), cursor(100))
+		expect(tt.earliestAfter(0.3)).toBe(150)
+		expect(tt.earliestAfter(0.75)).toBe(200)
+		expect(tt.earliestAfter(0)).toBe(-Infinity)
+	})
+})
+
 describe('TickTracker barline alignment', () => {
 	// Helper: create a cursor-like object at a given X
 	function cursor(x) {
