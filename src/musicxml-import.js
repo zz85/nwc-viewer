@@ -182,6 +182,7 @@ function extractInfo(root) {
 		title: '',
 		author: '',
 		lyricist: '',
+		subtitle: '',
 		copyright1: '',
 		copyright2: '',
 		comments: '',
@@ -204,6 +205,14 @@ function extractInfo(root) {
 		if (rights.length > 0) info.copyright1 = rights[0].textContent.trim()
 		if (rights.length > 1) info.copyright2 = rights[1].textContent.trim()
 	}
+
+	// Subtitle: a <credit-words> line that is neither the title nor the
+	// composer (e.g. From "5 centimeters per second"). work-title / creator
+	// above don't carry it, so recover it from the engraved credits.
+	const creditTexts = toArray(root.getElementsByTagName('credit-words'))
+		.map(c => c.textContent.trim())
+		.filter(Boolean)
+	info.subtitle = creditTexts.find(t => t !== info.title && t !== info.author) || ''
 
 	return info
 }
@@ -463,9 +472,18 @@ function convertMeasure(measureEl, state, tokens, measureIndex, totalMeasures) {
 			case 'note':
 				handleNote(el, state, tokens)
 				break
-			case 'direction':
+			case 'direction': {
+				// Multi-staff parts emit each direction once per staff pass;
+				// route it only to the staff named in <staff> (default 1), so
+				// pedal/dynamics/text aren't duplicated onto every staff.
+				if (state.staffCount > 1) {
+					const dirStaffText = xmlText(el, 'staff')
+					const dirStaff = dirStaffText ? parseInt(dirStaffText, 10) : 1
+					if (dirStaff !== state.staffNum) break
+				}
 				handleDirection(el, state, tokens)
 				break
+			}
 			case 'barline': {
 				const location = el.getAttribute('location') || 'right'
 				if (location === 'left') {
@@ -1024,6 +1042,14 @@ function handleDirection(dirEl, state, tokens) {
 						// for the audio tempo map. DURATION_MAP gives NWC codes (4 = quarter).
 						let beatDur = 1 / durCode
 						if (hasDot) beatDur *= 1.5
+						// A heading word in the same direction (e.g. "Adagio
+						// Cantabile") belongs to the tempo mark, not a separate
+						// text — collect it so it reads "Adagio Cantabile (♩=65)".
+						const wordEls = dirEl.getElementsByTagName('words')
+						const headingWords = toArray(wordEls)
+							.map(w => w.textContent.trim())
+							.filter(Boolean)
+							.join(' ')
 						tokens.push({
 							type: 'Tempo',
 							position: -7,
@@ -1031,6 +1057,7 @@ function handleDirection(dirEl, state, tokens) {
 							duration: Math.round(bpm),
 							note: durCode,
 							beatDuration: beatDur,
+							text: headingWords || undefined,
 							tickValue: state.tickCounter.value(),
 							tabValue: state.tabCounter.value(),
 							tabUntilValue: state.tabCounter.value(),
@@ -1079,9 +1106,12 @@ function handleDirection(dirEl, state, tokens) {
 
 				case 'pedal': {
 					const pedalType = child.getAttribute('type')
+					// Normalise to NWC's SustainPedalStatus convention
+					// (0 = Down / depress, 1 = Released), which typeset reads.
+					// MusicXML pedal change/continue acts as a re-depress.
 					tokens.push({
 						type: 'Pedal',
-						sustain: pedalType === 'start' ? 1 : 0,
+						sustain: pedalType === 'stop' ? 1 : 0,
 						pos: 8,
 						placement: 0,
 						tickValue: state.tickCounter.value(),
@@ -1134,6 +1164,21 @@ function handleDirection(dirEl, state, tokens) {
 							tickValue: state.tickCounter.value(),
 							tabValue: state.tabCounter.value(),
 							tabUntilValue: state.tabCounter.value() })
+					} else if (text && dirEl.getElementsByTagName('metronome').length === 0) {
+						// Plain expression/character text (dolce cantabile, tenuto,
+						// grazioso, animato, …). Render as italic PerformanceStyle,
+						// honouring the direction's above/below placement. Words
+						// paired with a metronome are left to the Tempo token so
+						// the tempo heading isn't drawn twice.
+						const below = dirEl.getAttribute('placement') === 'below'
+						tokens.push({
+							type: 'PerformanceStyle',
+							text: text.replace(/\s*(-\s*)+$/, '').trim(),
+							position: below ? -13 : 11,
+							tickValue: state.tickCounter.value(),
+							tabValue: state.tabCounter.value(),
+							tabUntilValue: state.tabCounter.value(),
+						})
 					}
 					break
 				}

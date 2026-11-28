@@ -3447,6 +3447,12 @@ function addTitleBlock(drawing, info, left, right, titleY, creditY) {
 		drawing.add(t)
 	}
 	add('title', (left + right) / 2, titleY, 'center', textFontCss(3))
+	// Subtitle (e.g. From "5 centimeters per second") sits centred just below
+	// the title. Only rendered when present, so title-less scores are unchanged.
+	if (info.subtitle) {
+		var subY = titleY + (creditY - titleY) * 0.9
+		add('subtitle', (left + right) / 2, subY, 'center', Math.round(getFontSize() * 0.55) + 'px ' + getMusicTextFamily())
+	}
 	add('author', right, creditY, 'right', textFontCss(4))
 	add('lyricist', left, creditY, 'left', textFontCss(4))
 }
@@ -4385,6 +4391,16 @@ function layoutToken(token, tokenIndex, staveIndex, cursor) {
 				cursor.posGlyph(tvText)
 				drawing.add(tvText)
 			}
+			break
+
+		case 'Pedal':
+			// Sustain pedal mark below the staff. NWC SustainPedalStatus:
+			// 0 = Down (depress → "Ped."), 1 = Released (lift → release star).
+			var pedPos = token.position !== undefined ? token.position : -15
+			var pedGlyphName = token.sustain === 1 ? 'keyboardPedalUp' : 'keyboardPedalPed'
+			var pedGlyph = token.drawingAnnotation = new Glyph(pedGlyphName, pedPos + 4)
+			cursor.posGlyph(pedGlyph)
+			drawing.add(pedGlyph)
 			break
 
 		case 'moo':
