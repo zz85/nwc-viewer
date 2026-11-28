@@ -145,6 +145,10 @@ const fontMap = {
 	coda: 'E048',
 	segno: 'E047',
 
+	// Keyboard pedal marks (U+E650–U+E65F)
+	keyboardPedalPed: 'E650',   // "Ped." — depress sustain pedal
+	keyboardPedalUp: 'E655',    // "✳" release star
+
 	// Brackets and braces (U+E000–U+E00F)
 	brace: 'E000',
 	bracketTop: 'E003',

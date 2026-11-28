@@ -1,4 +1,4 @@
-import { getFontSize, getZoomLevel, getLayoutMode, getShowHiddenItems, getPageDimensions, getPageMargins, getPageViewMode, getMusicTextFamily, getMusicFont, MUSIC_FONTS, getSpacingModel, getSpringDensity, getRodSpringBalance, getDurationProportionality } from '../constants.js'
+import { getFontSize, getFontSizeSetting, setEngravingFontSize, DEFAULT_FONT_SIZE, getZoomLevel, getLayoutMode, getShowHiddenItems, getPageDimensions, getPageMargins, getPageViewMode, getMusicTextFamily, getMusicFont, MUSIC_FONTS, getSpacingModel, getSpringDensity, getRodSpringBalance, getDurationProportionality } from '../constants.js'
 import { layoutBeaming } from './beams.js'
 import { layoutTies } from './ties.js'
 import { resizeToFit, DynamicMarking, ArticulationMark, Hairpin, VoltaBracket, TupletBracket, Glyph, PartialTie, getCode, glyphPathGet } from '../drawing.js'
@@ -82,6 +82,28 @@ const tickTracker = new TickTracker(X_STRETCH)
 let absCounter = 0
 let drawing // placeholder for drawing system
 let info // running debug info
+
+/**
+ * Boundaries for the line breaker, closed at the end of the music.  The final
+ * bar usually has no barline token (its ending barline is drawn by the layout),
+ * so without a terminal entry the breaker never sees its width and the last
+ * system can come out far wider than the page.  When the first staff's last
+ * barline already closes the music (notes and rests all come before it), it is
+ * left as the end: a terminal entry there would only cover the padding after
+ * it, and a forced break on that barline would leave an empty last system.
+ * The terminal entry is only ever the end of the last system, never a break,
+ * so every boundaryIndex the breaker returns still indexes `boundaries`.
+ */
+function withEndBoundary(boundaries, staves, endX) {
+	var last = boundaries[boundaries.length - 1]
+	if (!last || endX <= last.x + 1) return boundaries
+	var tokens = staves[0]?.tokens || []
+	var musicAfter = tokens.slice(last.tokenIndex + 1).some(function(t) {
+		return t.type === 'Note' || t.type === 'Chord' || t.type === 'Rest' || t.type === 'RestChord'
+	})
+	if (!musicAfter) return boundaries
+	return boundaries.concat({ x: endX, tokenIndex: -1, systemBreak: false, measure: last.measure, startsBar: false, terminal: true })
+}
 
 /**
  * Collects barline X positions from the first staff to identify measure boundaries.
@@ -1818,12 +1840,42 @@ function visibleScore(data) {
 	return Object.assign({}, data, { score: Object.assign({}, data.score, { staves: shown }) })
 }
 
+/** The file's staff size in points (NWC Page Setup), 16 when unknown. */
+function fileStaffSizePt(data) {
+	var pt = data.score.staffSize
+	return pt > 4 && pt <= 72 ? pt : 16
+}
+
+/**
+ * Lay out and draw the score.  Page layout engraves at the file's own staff
+ * size (points at 96 DPI), scaled by the staff size setting, as NWC prints
+ * it.  A system taller than a page would run into the next page's music, so
+ * then the score is laid out again at the size that makes the tallest system
+ * fit (down to the 12 px minimum).  Other layouts engrave at the setting.
+ */
 function score(dataOrContext) {
 	// Support both legacy data object and new MusicContext
 	const data = visibleScore(dataOrContext.getData ? dataOrContext.getData() : dataOrContext)
 	const ctx = dataOrContext.getContext ? dataOrContext.getContext() : window.ctx
 	const canvas = dataOrContext.getCanvas ? dataOrContext.getCanvas() : window.canvas
-	
+
+	if (getLayoutMode() !== 'page') {
+		setEngravingFontSize(getFontSizeSetting())
+		return layoutScore(data, ctx, canvas)
+	}
+	setEngravingFontSize(fileStaffSizePt(data) * 96 / 72 * getFontSizeSetting() / DEFAULT_FONT_SIZE)
+	for (var attempt = 0; ; attempt++) {
+		var fit = layoutScore(data, ctx, canvas)
+		if (!fit || fit.need <= fit.room || attempt === 3) return
+		// Spacing scales with the staff size, so one pass usually suffices
+		var size = Math.max(12, getFontSize() * fit.room / fit.need * 0.99)
+		if (size >= getFontSize()) return
+		setEngravingFontSize(size)
+	}
+}
+
+/** One layout pass at the current staff size; page layout returns its fit. */
+function layoutScore(data, ctx, canvas) {
 	ctx.clearRect(0, 0, canvas.width, canvas.height)
 	window.drawing = drawing = new Drawing(ctx)
 
@@ -1832,7 +1884,7 @@ function score(dataOrContext) {
 	currentAllowLayering = data.score.allowLayering !== false
 	currentStaffLabelMode = data.score.staffLabels || ''
 	currentTextFonts = data.score.textFonts || []
-	currentStaffSizePt = data.score.staffSize > 4 ? data.score.staffSize : 16
+	currentStaffSizePt = fileStaffSizePt(data)
 	var extents = computeStaffExtents(staves)
 	currentExtents = extents
 	// Bottom of the title block (title baseline 1.43 fs, author 2.14 fs; see
@@ -1934,7 +1986,7 @@ function score(dataOrContext) {
 	const isPageMode = getLayoutMode() === 'page'
 
 	if (isPageMode) {
-		scorePageLayout(drawing, data, staves, stavePointers, ctx, canvas)
+		return scorePageLayout(drawing, data, staves, stavePointers, ctx, canvas)
 	} else if (isWrapMode) {
 		scoreWrapLayout(drawing, data, staves, stavePointers, ctx, canvas)
 	} else {
@@ -2146,11 +2198,12 @@ function scoreWrapLayout(drawing, data, staves, stavePointers, ctx, canvas) {
 	// Compute system breaks using reduced page width that accounts for
 	// courtesy items on systems > 0.
 	var effectivePageWidth = pageWidth - estimatedCourtesyWidth
-	var systemBreaks = computeSystemBreaks(boundaries, effectivePageWidth, leftMargin)
+	var breakBoundaries = withEndBoundary(boundaries, staves, singleLineWidth)
+	var systemBreaks = computeSystemBreaks(breakBoundaries, effectivePageWidth, leftMargin)
 
 	// Two-pass refinement: if systems are poorly filled (large gaps from
 	// spring compression), re-run DP with scaled widths to pack more bars.
-	systemBreaks = reflowIfSparse(boundaries, systemBreaks, effectivePageWidth, leftMargin, singleLineWidth)
+	systemBreaks = reflowIfSparse(breakBoundaries, systemBreaks, effectivePageWidth, leftMargin, singleLineWidth)
 
 	// Build the break X list for the reflow
 	var breakXs = systemBreaks.map(b => b.x)
@@ -2631,10 +2684,11 @@ function scorePageLayout(drawing, data, staves, stavePointers, ctx, canvas) {
 	}
 
 	var effectiveContentW = contentW - estimatedCourtesyWidth
-	var systemBreaks = computeSystemBreaks(boundaries, effectiveContentW, leftMargin)
+	var breakBoundaries = withEndBoundary(boundaries, staves, singleLineWidth)
+	var systemBreaks = computeSystemBreaks(breakBoundaries, effectiveContentW, leftMargin)
 
 	// Two-pass refinement: same as wrap mode
-	systemBreaks = reflowIfSparse(boundaries, systemBreaks, effectiveContentW, leftMargin, singleLineWidth)
+	systemBreaks = reflowIfSparse(breakBoundaries, systemBreaks, effectiveContentW, leftMargin, singleLineWidth)
 
 	var breakXs = systemBreaks.map(b => b.x)
 	var systemCount = breakXs.length + 1
@@ -2766,6 +2820,14 @@ function scorePageLayout(drawing, data, staves, stavePointers, ctx, canvas) {
 	// Last page
 	pages.push({ systemStart: pageStart, systemEnd: systemCount - 1 })
 	var pageCount = pages.length
+
+	// Height the tallest system needs on a page: the first one under the
+	// title, the others from the top margin (see score: a system that
+	// doesn't fit runs into the next page)
+	var fit = { need: 0, room: contentH }
+	for (var fk = 0; fk < systemCount; fk++) {
+		fit.need = Math.max(fit.need, (fk === 0 ? titleHeight + firstTopClearance : topClearance) + sysHeight(fk))
+	}
 
 	// --- Compute page positions based on page view mode ---
 	var interPageGap = 24
@@ -3069,6 +3131,7 @@ function scorePageLayout(drawing, data, staves, stavePointers, ctx, canvas) {
 	splitCrossSystemTies(drawing, systemHeight, interSystemGap)
 
 	sizeSpacerAndRender(canvas, maxCanvasWidth, maxCanvasHeight)
+	return fit
 }
 
 /**
@@ -3384,6 +3447,12 @@ function addTitleBlock(drawing, info, left, right, titleY, creditY) {
 		drawing.add(t)
 	}
 	add('title', (left + right) / 2, titleY, 'center', textFontCss(3))
+	// Subtitle (e.g. From "5 centimeters per second") sits centred just below
+	// the title. Only rendered when present, so title-less scores are unchanged.
+	if (info.subtitle) {
+		var subY = titleY + (creditY - titleY) * 0.9
+		add('subtitle', (left + right) / 2, subY, 'center', Math.round(getFontSize() * 0.55) + 'px ' + getMusicTextFamily())
+	}
 	add('author', right, creditY, 'right', textFontCss(4))
 	add('lyricist', left, creditY, 'left', textFontCss(4))
 }
@@ -3453,7 +3522,7 @@ var currentAllowLayering = true // file-level allowLayering flag
  */
 var EXTENT_MARK_DEFAULTS = { Text: 11, Tempo: 11, PerformanceStyle: 9, Dynamic: -13, DynamicVariance: -13, TempoVariance: 11, Flow: 11 }
 function tokenExtent(tok) {
-	if (tok.Visibility === 'Never') return null
+	if (tok.Visibility === 'Never' || isOffStaffRest(tok)) return null
 	if (tok.type === 'Note' || tok.type === 'Rest' || (tok.type === 'Chord' && tok.notes)) {
 		var positions = tok.notes ? tok.notes.map(function(n) { return (n.position || 0) + 4 }) : [(tok.position || 0) + 4]
 		var lo = Math.min.apply(null, positions) - 1, hi = Math.max.apply(null, positions) + 1
@@ -3536,7 +3605,7 @@ function computeStaffExtents(staves) {
 
 		for (var ti = 0; ti < tokens.length; ti++) {
 			var tok = tokens[ti]
-			if (tok.Visibility === 'Never') continue
+			if (tok.Visibility === 'Never' || isOffStaffRest(tok)) continue
 
 			if (tok.type === 'Note' || tok.type === 'Rest' || (tok.type === 'Chord' && tok.notes)) {
 				var positions = tok.notes ? tok.notes.map(function(n) { return (n.position || 0) + 4 }) : [(tok.position || 0) + 4]
@@ -3791,7 +3860,19 @@ var HIDEABLE_ANNOTATIONS = new Set([
  *   SingleStaff — shown only when the score displays a single staff
  *   MultiStaff  — shown only when the score displays several staves
  */
+/**
+ * A rest moved far off its staff: an old NWC way of hiding a rest (in
+ * layered staves especially) is a vertical offset of hundreds of positions,
+ * which takes it off the printed page. Such rests are hidden, and don't
+ * count towards staff spacing. Real offsets stay within a few staff heights.
+ */
+var OFF_STAFF_REST = 48
+function isOffStaffRest(tok) {
+	return tok.type === 'Rest' && Math.abs(tok.position || 0) > OFF_STAFF_REST
+}
+
 function isTokenHidden(token, staveIndex) {
+	if (isOffStaffRest(token)) return true
 	var vis = token.Visibility
 	// Default visibility is 'Always' for most objects, but 'On Top Staff' for
 	// flow directions (NWC manual, Visibility property)
@@ -3957,7 +4038,8 @@ function layoutToken(token, tokenIndex, staveIndex, cursor) {
 
 			if (!sym) console.log('FAIL REST', token, duration)
 
-			s = new Glyph(sym, token.position + 4) // + 4
+			// An off-staff rest shows (with "Show hidden items") on the middle line
+			s = new Glyph(sym, (isOffStaffRest(token) ? 0 : token.position) + 4) // + 4
 			cursor.posGlyph(s)
 			s._text = info
 			// Hidden rests (filler rests in layered voices) keep their spacing
@@ -4311,6 +4393,16 @@ function layoutToken(token, tokenIndex, staveIndex, cursor) {
 			}
 			break
 
+		case 'Pedal':
+			// Sustain pedal mark below the staff. NWC SustainPedalStatus:
+			// 0 = Down (depress → "Ped."), 1 = Released (lift → release star).
+			var pedPos = token.position !== undefined ? token.position : -15
+			var pedGlyphName = token.sustain === 1 ? 'keyboardPedalUp' : 'keyboardPedalPed'
+			var pedGlyph = token.drawingAnnotation = new Glyph(pedGlyphName, pedPos + 4)
+			cursor.posGlyph(pedGlyph)
+			drawing.add(pedGlyph)
+			break
+
 		case 'moo':
 			console.log('as', token)
 			break
@@ -4628,4 +4720,4 @@ function clefFromString(str) {
 	}
 }
 
-export { score, renderPage, getTitleFields, computeCollapse, computeSystemBreaks, dpOptimalBreaks, computeBadness, buildBarlineMap, computeJustifyX, setPlaybackHighlighter, setInkBleedRenderer, reflowIfSparse }
+export { score, renderPage, getTitleFields, computeCollapse, computeSystemBreaks, withEndBoundary, computeStaffExtents, isOffStaffRest, fileStaffSizePt, dpOptimalBreaks, computeBadness, buildBarlineMap, computeJustifyX, setPlaybackHighlighter, setInkBleedRenderer, reflowIfSparse }
