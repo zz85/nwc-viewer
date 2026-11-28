@@ -595,7 +595,15 @@ function convertMeasure(measureEl, state, measureIndex, totalMeasures) {
 				if (state.staffCount > 1) {
 					const dirStaffText = xmlText(el, 'staff')
 					const dirStaff = dirStaffText ? parseInt(dirStaffText, 10) : 1
-					if (dirStaff !== state.staffNum) break
+					if (dirStaff !== state.staffNum) {
+						// A dynamic is the part's: a piano's "ff" written over
+						// the right hand plays in the left hand too (MuseScore's
+						// default dynamic range is the part, and MusicXML doesn't
+						// say otherwise). Every voice of this staff gets a hidden
+						// copy that playback reads and nothing draws.
+						handlePartDynamics(el, state)
+						break
+					}
 				}
 				{
 					const tokens = mainTokens(state)
@@ -1172,6 +1180,31 @@ function advanceTiming(noteEl, state) {
 // ---------------------------------------------------------------------------
 // Direction Handler
 // ---------------------------------------------------------------------------
+
+/** Hidden Dynamic tokens on every voice for a direction written on another staff of the part. */
+function handlePartDynamics(dirEl, state) {
+	const dynEls = dirEl.getElementsByTagName('dynamics')
+	for (let i = 0; i < dynEls.length; i++) {
+		const dynNodes = dynEls[i].childNodes
+		for (let k = 0; k < dynNodes.length; k++) {
+			if (dynNodes[k].nodeType !== 1 || !DYNAMIC_NAMES.has(dynNodes[k].tagName)) continue
+			const dynName = dynNodes[k].tagName
+			for (const voice of state.voices) {
+				voice.tokens.push({
+					type: 'Dynamic',
+					dynamic: dynName,
+					position: -13,
+					style: DYNAMIC_STYLE_MAP[dynName] !== undefined ? DYNAMIC_STYLE_MAP[dynName] : 4,
+					Visibility: 'Never',
+					tickValue: state.tickCounter.value(),
+					tabValue: state.tabCounter.value(),
+					tabUntilValue: state.tabCounter.value(),
+				})
+			}
+			break
+		}
+	}
+}
 
 /** NWC-style staff position of a direction: 11 above the staff, -13 below. */
 function directionPosition(dirEl, defaultBelow) {

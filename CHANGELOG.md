@@ -8,12 +8,14 @@
 - Accidentals are drawn where the file writes `<accidental>`; `<alter>` alone sets what sounds (F# in G major no longer carries a sharp)
 - Tuplets carry their ratio: sextuplets read 6, not 3; `show-number="none"` hides the numeral
 - Three-staff piano parts hide a staff from the systems where it only rests (MuseScore's hide empty staves), with the tempo mark moving to the top shown staff
-- Tempo marks sit above the staff, dynamics follow their `placement`; every voice plays the staff's dynamics
+- Tempo marks sit above the staff, dynamics follow their `placement`; every voice plays the staff's dynamics, and every staff of a part plays the part's (a piano's ff over the right hand reaches the left, as MuseScore plays it)
 
 #### Engraving & Layout
 - A note at a time between other staves' notes goes after the one that began before it (a melody at the beat under an odd tuplet), and an empty staff's barline lands past the other staves' notes
 - The sparse-system reflow keeps the first breaks where a packed system can't compress to the page width
 - System gaps and the first system's clearance read the staves shown in each system when staves collapse
+- Layered staves draw their shared clefs, signatures, barlines and staff lines once: the copies are hidden, so the 3D view and vector exports don't fly in five clefs
+- A hidden mark takes no room: it no longer drags the cursor to other staves' marks at its time, which spread a layered staff's clef change across the bar
 
 ### v2.6 - October 2026
 

@@ -1586,6 +1586,31 @@ export async function unzip(buffer) {
 		expect(result.score.staves[0].tokens.some(t => t.type === 'Boundary')).toBe(false)
 	})
 
+	it('plays a dynamic written on one staff of a part on every staff of the part', async () => {
+		await setup()
+		const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves><clef number="1"><sign>G</sign><line>2</line></clef><clef number="2"><sign>F</sign><line>4</line></clef></attributes>
+      <direction placement="below"><direction-type><dynamics><ff/></dynamics></direction-type><staff>1</staff></direction>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><type>whole</type><voice>1</voice><staff>1</staff></note>
+      <backup><duration>4</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><type>whole</type><voice>5</voice><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>`
+		const result = await parseMusicXML(xml, 'test.musicxml')
+		const [treble, bass] = result.score.staves
+		const shown = treble.tokens.filter(t => t.type === 'Dynamic')
+		expect(shown.length).toBe(1)
+		expect(shown[0].Visibility).toBeUndefined()
+		// The bass staff plays it too, from a copy that isn't drawn
+		const copies = bass.tokens.filter(t => t.type === 'Dynamic')
+		expect(copies.map(t => [t.dynamic, t.Visibility, t.tickValue])).toEqual([['ff', 'Never', 0]])
+	})
+
 	it('places a tempo above the staff and a dynamic by its placement', async () => {
 		await setup()
 		const xml = `<?xml version="1.0" encoding="UTF-8"?>

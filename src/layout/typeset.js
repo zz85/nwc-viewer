@@ -2000,6 +2000,9 @@ function layoutScore(data, ctx, canvas) {
 
 	console.log('stavePointers', stavePointers)
 
+	/* Layered staves draw their shared marks once */
+	hideLayeredDuplicates(drawing, staves)
+
 	/* Layout Beams */
 	drawing.currentStaff = null
 	layoutBeaming(drawing, data)
@@ -2030,6 +2033,37 @@ function layoutScore(data, ctx, canvas) {
 		scoreWrapLayout(drawing, data, staves, stavePointers, ctx, canvas)
 	} else {
 		scoreScrollLayout(drawing, data, staves, stavePointers, ctx, canvas)
+	}
+}
+
+/**
+ * Layered staves (drawn at one height) each carry their own clef, key and
+ * time signatures, barlines and staff lines, which the layout aligns to the
+ * same place: a MusicXML staff's voices all do, and NWC layers may. On the
+ * page the copies cover each other; anything that takes the elements apart
+ * (the 3D view flying each piece in, a vector export) shows every one. The
+ * first stays, and each later element of the same kind at the same place
+ * is hidden; it keeps its position, which the layout and the measure
+ * geometry still read.
+ */
+function hideLayeredDuplicates(drawing, staves) {
+	var layered = false
+	for (var si = 1; si < staves.length && !layered; si++) layered = getStaffY(si) === getStaffY(si - 1)
+	if (!layered) return
+	var seen = new Set()
+	for (var el of drawing.set) {
+		if (el.hidden) continue
+		var kind = el.constructor && el.constructor.name
+		var key
+		if (el instanceof Stave) key = 'stave'
+		else if (el instanceof Barline) key = 'bar' + el.style + ':' + el.len + ':' + (el.extendBelow || 0)
+		else if (el instanceof KeySignature) key = 'key' + (el.accidentals || []).join(',') + ':' + el.clef
+		else if (el instanceof TimeSignature) key = 'time' + el.name
+		else if (/Clef$/.test(kind)) key = 'clef' + kind
+		else continue
+		key += '@' + Math.round(el.x * 100) + ',' + Math.round(el.y * 100) + ',' + Math.round((el.width || 0) * 100)
+		if (seen.has(key)) el.hidden = true
+		else seen.add(key)
 	}
 }
 
@@ -4014,6 +4048,7 @@ function layoutToken(token, tokenIndex, staveIndex, cursor) {
 
 	// console.log('handleToken', token)
 	const isBarline = type === 'Barline'
+	var staveXBefore = cursor.staveX
 	if (isBarline) {
 		tickTracker.alignBarline(token, cursor)
 	} else {
@@ -4023,7 +4058,13 @@ function layoutToken(token, tokenIndex, staveIndex, cursor) {
 	let clef
 
 	var hidden = isTokenHidden(token, staveIndex)
-	if (hidden && HIDEABLE_ANNOTATIONS.has(type) && !getShowHiddenItems()) return
+	if (hidden && HIDEABLE_ANNOTATIONS.has(type) && !getShowHiddenItems()) {
+		// A hidden mark takes no room: the alignment above moved the
+		// cursor to the marks at its time on other staves, which would
+		// push this staff's next item (a clef change) past them
+		cursor.staveX = staveXBefore
+		return
+	}
 
 	switch (type) {
 		default:
